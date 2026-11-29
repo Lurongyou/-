@@ -1,0 +1,148 @@
+name: Build Native Libraries (FFmpeg)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-native-libs.yml'
+env:
+  # 与 app/build.gradle.kts 的 ndkVersion（27.2.12479018，即 r27c）保持一致，避免两套原生库工具链漂移
+  NDK_VERSION: r27c
+  # FFmpeg 9.0.2（2026-09-18 发布的最新稳定版）。注意 9.0 是大版本，API/ABI 有破坏性变更
+  FFMPEG_VERSION: n9.0.2
+  # 官方仓库；开发已迁到 code.ffmpeg.org，GitHub 只是镜像，所以直接用官方 git 地址
+  FFMPEG_REPO: https://git.ffmpeg.org/ffmpeg.git
+  ANDROID_API: 26
+jobs:
+  build-ffmpeg:
+    name: Build FFmpeg (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            arch: aarch64
+            cpu: armv8-a
+            clang_prefix: aarch64-linux-android
+            extra_cflags: ""
+          - abi: armeabi-v7a
+            arch: arm
+            cpu: armv7-a
+            clang_prefix: armv7a-linux-androideabi
+            # NDK 默认的 armv7a 不带 NEON，FFmpeg 的汇编优化需要它
+            extra_cflags: "-march=armv7-a -mfloat-abi=softfp -mfpu=neon"
+          - abi: x86_64
+            arch: x86_64
+            cpu: x86-64
+            clang_prefix: x86_64-linux-android
+            extra_cflags: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm yasm
+
+      - name: Download NDK
+        run: |
+          wget -q https://dl.google.com/android/repository/android-ndk-${{ env.NDK_VERSION }}-linux.zip
+          unzip -q android-ndk-${{ env.NDK_VERSION }}-linux.zip
+          echo "NDK_ROOT=$PWD/android-ndk-${{ env.NDK_VERSION }}" >> $GITHUB_ENV
+          echo "TOOLCHAIN=$PWD/android-ndk-${{ env.NDK_VERSION }}/toolchains/llvm/prebuilt/linux-x86_64" >> $GITHUB_ENV
+
+      - name: Check FFmpeg tag exists
+        run: |
+          if ! git ls-remote --exit-code --tags ${{ env.FFMPEG_REPO }} "refs/tags/${{ env.FFMPEG_VERSION }}" >/dev/null; then
+            echo "::error::FFmpeg tag ${{ env.FFMPEG_VERSION }} 不存在，请到 https://git.ffmpeg.org/gitweb/ffmpeg.git/tags 确认版本号"
+            exit 1
+          fi
+
+      - name: Clone FFmpeg
+        run: git clone --branch ${{ env.FFMPEG_VERSION }} --depth 1 ${{ env.FFMPEG_REPO }} ffmpeg-src
+
+      - name: Configure, build, install
+        run: |
+          cd ffmpeg-src
+          export CC=$TOOLCHAIN/bin/${{ matrix.clang_prefix }}${{ env.ANDROID_API }}-clang
+          export CXX=$TOOLCHAIN/bin/${{ matrix.clang_prefix }}${{ env.ANDROID_API }}-clang++
+          export AR=$TOOLCHAIN/bin/llvm-ar
+          export STRIP=$TOOLCHAIN/bin/llvm-strip
+          export NM=$TOOLCHAIN/bin/llvm-nm
+          export RANLIB=$TOOLCHAIN/bin/llvm-ranlib
+          export SYSROOT=$TOOLCHAIN/sysroot
+          ./configure \
+            --prefix=$PWD/../ffmpeg-install \
+            --target-os=android \
+            --arch=${{ matrix.arch }} \
+            --cpu=${{ matrix.cpu }} \
+            --sysroot=$SYSROOT \
+            --cc=$CC --cxx=$CXX --ar=$AR --strip=$STRIP --nm=$NM --ranlib=$RANLIB \
+            --extra-cflags="-fPIC -ffunction-sections -fdata-sections ${{ matrix.extra_cflags }}" \
+            --extra-ldflags="-Wl,-z,max-page-size=16384" \
+            --enable-cross-compile --enable-pic \
+            --disable-debug --disable-stripping \
+            --disable-doc --disable-htmlpages --disable-manpages --disable-podpages --disable-txtpages \
+            --disable-ffplay --disable-ffprobe --disable-ffmpeg \
+            --disable-shared --enable-static \
+            --disable-autodetect --disable-network --disable-hwaccels --disable-filters \
+            --disable-encoders --disable-muxers \
+            --disable-devices --disable-avfilter --disable-swscale \
+            --disable-indevs --disable-outdevs \
+            --disable-parsers --enable-parser=aac,aac_latm,ac3,dca,flac,mpegaudio,opus,vorbis,amr,mlp,tak \
+            --disable-decoders --enable-decoder=flac,alac,mp3,mp3float,mp2,mp2float,aac,aac_latm,ac3,eac3,dca,truehd,mlp,opus,vorbis,wmav1,wmav2,wmapro,wmalossless,ape,wavpack,tta,tak,amrnb,amrwb,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,pcm_s8,pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_alaw,pcm_mulaw,adpcm_ms,adpcm_ima_wav,adpcm_ima_qt \
+            --disable-demuxers --enable-demuxer=mp3,flac,ogg,wav,w64,aiff,caf,mov,matroska,asf,xwma,ape,wv,tta,tak,aac,ac3,eac3,dts,dtshd,truehd,mlp,amr,amrnb,amrwb,dsf,iff,mpc,mpc8 \
+            --disable-protocols --enable-protocol=file \
+            --enable-small
+          # 确认没有误开 GPL / nonfree 组件，保持 LGPL
+          if grep -Eq '#define (CONFIG_GPL|CONFIG_NONFREE) 1' config.h; then
+            echo "::error::检测到 GPL/nonfree 被启用，终止构建"
+            exit 1
+          fi
+          grep 'FFMPEG_LICENSE' config.h
+          make -j$(nproc)
+          make install
+
+      - name: Collect output
+        run: |
+          mkdir -p output/ffmpeg/lib/${{ matrix.abi }}
+          mkdir -p output/ffmpeg/include
+          cp ffmpeg-install/lib/libavformat.a ffmpeg-install/lib/libavcodec.a ffmpeg-install/lib/libswresample.a ffmpeg-install/lib/libavutil.a output/ffmpeg/lib/${{ matrix.abi }}/
+          cp -r ffmpeg-install/include/libavformat ffmpeg-install/include/libavcodec ffmpeg-install/include/libswresample ffmpeg-install/include/libavutil output/ffmpeg/include/
+          # LGPL 合规所需：许可证文本与构建配置
+          cp ffmpeg-src/COPYING.LGPLv2.1 ffmpeg-src/LICENSE.md output/ffmpeg/ 2>/dev/null || true
+          {
+            echo "FFmpeg ${{ env.FFMPEG_VERSION }}"
+            echo "NDK ${{ env.NDK_VERSION }}, API ${{ env.ANDROID_API }}, ABI ${{ matrix.abi }}"
+            grep -E 'FFMPEG_CONFIGURATION|FFMPEG_LICENSE' ffmpeg-src/config.h
+          } > output/ffmpeg/BUILD_INFO-${{ matrix.abi }}.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-${{ matrix.abi }}
+          path: output/ffmpeg/
+
+  merge:
+    name: Merge artifacts
+    needs: [build-ffmpeg]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts/
+          merge-multiple: false
+      - run: |
+          set -e
+          mkdir -p native-libs/ffmpeg/lib
+          cp -r artifacts/ffmpeg-arm64-v8a/include native-libs/ffmpeg/include
+          cp artifacts/ffmpeg-arm64-v8a/COPYING.LGPLv2.1 artifacts/ffmpeg-arm64-v8a/LICENSE.md native-libs/ffmpeg/ 2>/dev/null || true
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            cp -r artifacts/ffmpeg-$abi/lib/$abi native-libs/ffmpeg/lib/
+            cp artifacts/ffmpeg-$abi/BUILD_INFO-$abi.txt native-libs/ffmpeg/
+          done
+          find native-libs | sort
+          tar czf native-libs.tar.gz native-libs/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-libs-complete
+          path: native-libs.tar.gz
